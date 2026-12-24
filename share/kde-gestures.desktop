@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=KDE Gestures
+GenericName=Extra touchpad swipe gestures
+Comment=Three-finger up/down swipes for Overview and Show Desktop
+Exec=%INSTALL_DIR%/bin/kde-gestures
+Icon=input-touchpad
+Terminal=false
+X-KDE-autostart-phase=2
+X-GNOME-Autostart-enabled=true
+NoDisplay=true

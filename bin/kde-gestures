@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""
+kde-gestures -- extra touchpad swipe gestures for KDE Plasma 6 / Wayland.
+
+KWin 6.8 hardcodes its touchpad gestures (3+4 finger left/right switch Virtual
+Desktops, 4 finger up/down open Overview / Grid View) and offers no setting for
+them.  This daemon adds the ones KWin leaves unused by watching libinput's own
+gesture events and firing an existing KDE global shortcut over D-Bus.  It never
+injects input and never touches the gestures KWin already handles, so the
+built-in ones keep working exactly as before.
+
+Requires:  libinput-tools, and read access to the touchpad device
+           (membership of the "input" group).
+
+Config: ~/.config/kde-spaces/gestures.json
+  {
+    "bindings": {
+      "3:up":   {"component": "kwin",        "shortcut": "Overview"},
+      "3:down": {"component": "kwin",        "shortcut": "MinimizeAll"}
+    },
+    "threshold": 120
+  }
+
+A binding may also be {"command": ["some", "program"]}.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+from gi.repository import Gio, GLib
+
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "kde-spaces")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "gestures.json")
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), "kde-spaces")
+LOG_FILE = os.path.join(STATE_DIR, "kde-gestures.log")
+MAX_LOG_BYTES = 256 * 1024
+
+DEFAULT_CONFIG = {
+    "bindings": {
+        "3:up": {"component": "kwin", "shortcut": "Overview",
+                 "comment": "Mission Control"},
+        "3:down": {"component": "kwin", "shortcut": "MinimizeAll",
+                   "comment": "Show Desktop: minimize every window, again to restore"},
+    },
+    "threshold": 120,
+}
+
+BEGIN = re.compile(r"GESTURE_SWIPE_BEGIN\s+\S+\s+(\d+)")
+UPDATE = re.compile(r"GESTURE_SWIPE_UPDATE\s+\S+\s+(\d+)\s+([-\d.]+)/\s*([-\d.]+)")
+END = re.compile(r"GESTURE_SWIPE_END\s+\S+\s+(\d+)(\s+cancelled)?")
+
+
+def log(msg):
+    line = "%s  %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print(line, flush=True)
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > MAX_LOG_BYTES:
+            os.replace(LOG_FILE, LOG_FILE + ".1")
+        with open(LOG_FILE, "a") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_config():
+    if not os.path.exists(CONFIG_FILE):
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(CONFIG_FILE, "w") as fh:
+            json.dump(DEFAULT_CONFIG, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        return dict(DEFAULT_CONFIG)
+    try:
+        with open(CONFIG_FILE) as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError) as exc:
+        log("WARNING: %s is unreadable (%s); using defaults" % (CONFIG_FILE, exc))
+        return dict(DEFAULT_CONFIG)
+    cfg.setdefault("bindings", DEFAULT_CONFIG["bindings"])
+    cfg.setdefault("threshold", DEFAULT_CONFIG["threshold"])
+    return cfg
+
+
+def find_touchpad():
+    """Return the /dev/input/eventN of the first touchpad, or None."""
+    try:
+        with open("/proc/bus/input/devices") as fh:
+            blocks = fh.read().split("\n\n")
+    except OSError:
+        return None
+    for block in blocks:
+        low = block.lower()
+        if "touchpad" not in low and "synaptics" not in low and "trackpad" not in low:
+            continue
+        m = re.search(r"Handlers=.*?(event\d+)", block)
+        if m:
+            return "/dev/input/" + m.group(1)
+    return None
+
+
+class Invoker:
+    def __init__(self):
+        self.conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+    def invoke(self, binding):
+        if "command" in binding:
+            try:
+                subprocess.Popen(binding["command"])
+            except OSError as exc:
+                log("ERROR running %s: %s" % (binding["command"], exc))
+            return
+        component = binding.get("component")
+        shortcut = binding.get("shortcut")
+        if not component or not shortcut:
+            log("ERROR: binding has neither command nor component/shortcut: %r" % binding)
+            return
+        try:
+            self.conn.call_sync(
+                "org.kde.kglobalaccel", "/component/" + component,
+                "org.kde.kglobalaccel.Component", "invokeShortcut",
+                GLib.Variant("(s)", (shortcut,)), None,
+                Gio.DBusCallFlags.NONE, 5000, None)
+        except Exception as exc:                        # noqa: BLE001
+            log("ERROR invoking %s/%s: %s" % (component, shortcut, exc))
+
+
+def run(device, cfg, invoker):
+    tool = shutil.which("libinput")
+    if not tool:
+        log("libinput tool not found -- install the 'libinput-tools' package")
+        return 1
+    if not os.access(device, os.R_OK):
+        log("cannot read %s -- add yourself to the 'input' group and log back in"
+            % device)
+        return 1
+
+    cmd = [tool, "debug-events", "--device", device]
+    log("watching %s" % device)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            text=True, bufsize=1)
+
+    fingers = 0
+    dx = dy = 0.0
+    threshold = float(cfg.get("threshold", 120))
+    bindings = cfg["bindings"]
+
+    for line in proc.stdout:
+        m = BEGIN.search(line)
+        if m:
+            fingers, dx, dy = int(m.group(1)), 0.0, 0.0
+            continue
+        m = UPDATE.search(line)
+        if m:
+            fingers = int(m.group(1))
+            dx += float(m.group(2))
+            dy += float(m.group(3))
+            continue
+        m = END.search(line)
+        if not m:
+            continue
+        cancelled = bool(m.group(2))
+        n, adx, ady = fingers, abs(dx), abs(dy)
+        fingers, dx_, dy_ = 0, dx, dy
+        if cancelled or ady <= adx or ady < threshold:
+            dx = dy = 0.0
+            continue
+        direction = "down" if dy_ > 0 else "up"
+        key = "%d:%s" % (n, direction)
+        dx = dy = 0.0
+        binding = bindings.get(key)
+        if binding:
+            log("%s -> %s" % (key, binding.get("shortcut") or binding.get("command")))
+            invoker.invoke(binding)
+
+    rc = proc.wait()
+    log("libinput exited with %d" % rc)
+    return rc
+
+
+def main(argv):
+    if len(argv) > 1 and argv[1] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cfg = load_config()
+    device = cfg.get("device") or find_touchpad()
+    if not device:
+        log("no touchpad found in /proc/bus/input/devices")
+        return 1
+    if len(argv) > 1 and argv[1] == "check":
+        print("touchpad   : %s" % device)
+        print("readable   : %s" % ("yes" if os.access(device, os.R_OK) else
+                                   "NO (join the 'input' group)"))
+        print("libinput   : %s" % (shutil.which("libinput") or
+                                   "MISSING (install libinput-tools)"))
+        print("config     : %s" % CONFIG_FILE)
+        for k, v in sorted(cfg["bindings"].items()):
+            print("  %-7s -> %s" % (k, v.get("shortcut") or v.get("command")))
+        return 0
+
+    invoker = Invoker()
+    # libinput can die if the device is replugged; come back after a pause
+    while True:
+        rc = run(device, cfg, invoker)
+        if rc == 1:
+            return 1
+        time.sleep(5)
+        device = cfg.get("device") or find_touchpad() or device
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
