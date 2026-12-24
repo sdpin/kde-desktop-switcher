@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=KDE Spaces
+GenericName=Per-virtual-desktop wallpaper and shortcuts
+Comment=Gives every KWin Virtual Desktop its own wallpaper, shortcuts and icon layout
+Exec=%INSTALL_DIR%/bin/kde-spaces daemon
+Icon=preferences-desktop-virtual
+Terminal=false
+X-KDE-autostart-phase=2
+X-GNOME-Autostart-enabled=true
+NoDisplay=true

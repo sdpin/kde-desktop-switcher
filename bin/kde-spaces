@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""
+kde-spaces -- macOS-Spaces-like independent Virtual Desktops for KDE Plasma 6.
+
+Each KWin Virtual Desktop (identified by its stable UUID) gets its own:
+  * wallpaper
+  * set of desktop files / application shortcuts
+  * icon arrangement
+
+How it works
+------------
+~/Desktop is turned into a symlink that points at one real folder per space
+(~/Desktops/<Name>).  The Folder View containment keeps its url at the
+standard "desktop:/", which is the only value for which Plasma renders
+.desktop files with their real name and icon.  On a desktop switch we
+re-point the symlink, tell KIO to re-list desktop:/ (org.kde.KDirNotify),
+and use Plasma's own scripting API to set the wallpaper and restore that
+space's saved icon positions.
+
+Everything is keyed by desktop UUID, so adding or removing a Virtual Desktop
+never disturbs the others.  Widgets, panels and all other Plasma settings are
+untouched: only the wallpaper keys and the Folder View "positions" key of the
+existing desktop containment are ever written.
+
+Commands:
+  kde-spaces daemon     run the switcher (started at login)
+  kde-spaces apply      apply the current desktop's space now
+  kde-spaces capture    save the desktop's current look into its space
+  kde-spaces status     show what is configured
+  kde-spaces init [DIR] create a folder per Virtual Desktop and seed the config
+  kde-spaces doctor     check the installation
+"""
+
+import json
+import os
+import sys
+import time
+import signal
+
+from gi.repository import Gio, GLib
+
+APP = "kde-spaces"
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), APP)
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), APP)
+LOG_FILE = os.path.join(STATE_DIR, "kde-spaces.log")
+
+DESKTOP_LINK = os.path.join(HOME, "Desktop")
+DEFAULT_BASE = os.path.join(HOME, "Desktops")
+
+KWIN_NAME = "org.kde.KWin"
+KWIN_PATH = "/VirtualDesktopManager"
+KWIN_IFACE = "org.kde.KWin.VirtualDesktopManager"
+PLASMA_NAME = "org.kde.plasmashell"
+PLASMA_PATH = "/PlasmaShell"
+PLASMA_IFACE = "org.kde.PlasmaShell"
+
+DEFAULT_WALLPAPER_PLUGIN = "org.kde.image"
+MAX_LOG_BYTES = 256 * 1024
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+
+def log(msg):
+    line = "%s  %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print(line, flush=True)
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > MAX_LOG_BYTES:
+            os.replace(LOG_FILE, LOG_FILE + ".1")
+        with open(LOG_FILE, "a") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_config():
+    if not os.path.exists(CONFIG_FILE):
+        return {"version": 2, "base": DEFAULT_BASE, "spaces": {}}
+    try:
+        with open(CONFIG_FILE) as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError) as exc:
+        log("WARNING: cannot read %s (%s); starting from scratch" % (CONFIG_FILE, exc))
+        return {"version": 2, "base": DEFAULT_BASE, "spaces": {}}
+    cfg.setdefault("version", 2)
+    cfg.setdefault("base", DEFAULT_BASE)
+    cfg.setdefault("spaces", {})
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(cfg, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, CONFIG_FILE)
+
+
+# --------------------------------------------------------------------------- #
+# the ~/Desktop symlink
+# --------------------------------------------------------------------------- #
+
+def desktop_link_ok():
+    """True when ~/Desktop is a symlink we may re-point."""
+    return os.path.islink(DESKTOP_LINK)
+
+
+def current_desktop_target():
+    if not os.path.islink(DESKTOP_LINK):
+        return None
+    return os.path.realpath(DESKTOP_LINK)
+
+
+def point_desktop_at(folder):
+    """Re-point ~/Desktop at `folder`. Refuses if ~/Desktop is a real dir."""
+    if not folder:
+        return False
+    folder = os.path.abspath(os.path.expanduser(folder))
+    if not os.path.isdir(folder):
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as exc:
+            log("ERROR: cannot create %s: %s" % (folder, exc))
+            return False
+    if os.path.exists(DESKTOP_LINK) and not os.path.islink(DESKTOP_LINK):
+        log("REFUSING to touch %s: it is a real directory, not a symlink. "
+            "Run 'kde-spaces init' first." % DESKTOP_LINK)
+        return False
+    if current_desktop_target() == os.path.realpath(folder):
+        return True
+    tmp = DESKTOP_LINK + ".kde-spaces-tmp"
+    try:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+        os.symlink(folder, tmp)
+        os.rename(tmp, DESKTOP_LINK)      # atomic swap
+    except OSError as exc:
+        log("ERROR: cannot re-point %s: %s" % (DESKTOP_LINK, exc))
+        return False
+    return True
+
+
+# --------------------------------------------------------------------------- #
+# D-Bus
+# --------------------------------------------------------------------------- #
+
+class Bus:
+    def __init__(self):
+        self.conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+    def call(self, name, path, iface, method, args, timeout=20000):
+        return self.conn.call_sync(
+            name, path, iface, method, args, None,
+            Gio.DBusCallFlags.NONE, timeout, None)
+
+    def get_prop(self, name, path, iface, prop):
+        res = self.call(name, path, "org.freedesktop.DBus.Properties",
+                        "Get", GLib.Variant("(ss)", (iface, prop)))
+        return res.unpack()[0]
+
+    def has_name(self, name):
+        res = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus", "NameHasOwner",
+                        GLib.Variant("(s)", (name,)))
+        return res.unpack()[0]
+
+    # -- KWin ------------------------------------------------------------- #
+    def current_desktop(self):
+        return self.get_prop(KWIN_NAME, KWIN_PATH, KWIN_IFACE, "current")
+
+    def desktops(self):
+        """[(position, uuid, name), ...]"""
+        raw = self.get_prop(KWIN_NAME, KWIN_PATH, KWIN_IFACE, "desktops")
+        return [(d[0], d[1], d[2]) for d in raw]
+
+    # -- Plasma ----------------------------------------------------------- #
+    def plasma_script(self, script):
+        res = self.call(PLASMA_NAME, PLASMA_PATH, PLASMA_IFACE,
+                        "evaluateScript", GLib.Variant("(s)", (script,)))
+        return res.unpack()[0]
+
+    # -- KIO -------------------------------------------------------------- #
+    def kdirnotify(self, url="desktop:/"):
+        """Make every KDirLister re-list `url` (the symlink target changed)."""
+        for member, payload in (("FilesAdded", GLib.Variant("(s)", (url,))),
+                                ("FilesChanged", GLib.Variant("(as)", ([url],)))):
+            try:
+                self.conn.emit_signal(None, "/", "org.kde.KDirNotify",
+                                      member, payload)
+            except Exception as exc:                     # noqa: BLE001
+                log("WARNING: KDirNotify.%s failed: %s" % (member, exc))
+
+
+# --------------------------------------------------------------------------- #
+# Plasma scripting
+# --------------------------------------------------------------------------- #
+
+JS_PREAMBLE = r"""
+function desktopContainments() {
+    var out = [], ds = desktops();
+    for (var i = 0; i < ds.length; i++) {
+        var d = ds[i];
+        if (d.type === "org.kde.plasma.folder" || d.type === "org.kde.desktopcontainment") {
+            out.push(d);
+        }
+    }
+    return out;
+}
+function snapshotOf(d) {
+    d.currentConfigGroup = ["General"];
+    var snap = {
+        id: d.id, screen: d.screen, type: d.type,
+        positions: d.readConfig("positions"),
+        sortMode: d.readConfig("sortMode"),
+        wallpaperPlugin: d.wallpaperPlugin
+    };
+    d.currentConfigGroup = ["Wallpaper", d.wallpaperPlugin, "General"];
+    snap.image = d.readConfig("Image");
+    snap.fillMode = d.readConfig("FillMode");
+    snap.color = d.readConfig("Color");
+    return snap;
+}
+"""
+
+JS_SNAPSHOT = JS_PREAMBLE + r"""
+var out = [], cs = desktopContainments();
+for (var i = 0; i < cs.length; i++) { out.push(snapshotOf(cs[i])); }
+print(JSON.stringify(out));
+"""
+
+JS_SWITCH = JS_PREAMBLE + r"""
+var PLAN = __PLAN__;
+var out = [], cs = desktopContainments();
+for (var i = 0; i < cs.length; i++) {
+    var d = cs[i];
+    out.push(snapshotOf(d));                    // record the space we are leaving
+    var want = PLAN[String(d.screen)];
+    if (!want) { continue; }
+
+    if (want.wallpaperPlugin && want.wallpaperPlugin !== d.wallpaperPlugin) {
+        d.wallpaperPlugin = want.wallpaperPlugin;
+    }
+    d.currentConfigGroup = ["Wallpaper", want.wallpaperPlugin || d.wallpaperPlugin, "General"];
+    if (want.image)    { d.writeConfig("Image", want.image); }
+    if (want.fillMode) { d.writeConfig("FillMode", want.fillMode); }
+    if (want.color)    { d.writeConfig("Color", want.color); }
+
+    d.currentConfigGroup = ["General"];
+    d.writeConfig("positions", want.positions || "");
+    if (want.sortMode) { d.writeConfig("sortMode", want.sortMode); }
+
+    d.reloadConfig();
+}
+print(JSON.stringify(out));
+"""
+
+
+def js_switch(plan):
+    return JS_SWITCH.replace("__PLAN__", json.dumps(plan))
+
+
+# --------------------------------------------------------------------------- #
+# core
+# --------------------------------------------------------------------------- #
+
+class Spaces:
+    def __init__(self):
+        self.bus = Bus()
+        self.cfg = load_config()
+        self.active = self.cfg.get("active")
+
+    def space(self, uuid):
+        return self.cfg["spaces"].setdefault(uuid, {})
+
+    def screens_of(self, uuid):
+        return self.space(uuid).setdefault("screens", {})
+
+    def folder_of(self, uuid):
+        return self.space(uuid).get("folder")
+
+    def snapshot(self):
+        raw = self.bus.plasma_script(JS_SNAPSHOT).strip()
+        return json.loads(raw) if raw else []
+
+    def store_snapshot(self, uuid, snaps):
+        if not uuid:
+            return
+        screens = self.screens_of(uuid)
+        for s in snaps:
+            key = str(s.get("screen"))
+            if key == "-1":
+                continue                       # containment is off-screen
+            screens[key] = {
+                "positions": s.get("positions") or "",
+                "sortMode": s.get("sortMode") or "",
+                "wallpaperPlugin": s.get("wallpaperPlugin") or DEFAULT_WALLPAPER_PLUGIN,
+                "image": s.get("image") or "",
+                "fillMode": s.get("fillMode") or "",
+                "color": s.get("color") or "",
+            }
+        # remember where this space's files live
+        tgt = current_desktop_target()
+        if tgt and not self.space(uuid).get("folder"):
+            self.space(uuid)["folder"] = tgt
+
+    def switch_to(self, uuid, remember_as=None):
+        known = bool(self.screens_of(uuid))
+
+        # 1. swap the files first, so Plasma relists while we paint
+        folder = self.folder_of(uuid)
+        if folder and point_desktop_at(folder):
+            self.bus.kdirnotify()
+
+        # 2. snapshot the outgoing space + paint the incoming one, atomically
+        plan = self.plan_for(uuid)
+        try:
+            raw = self.bus.plasma_script(js_switch(plan)).strip()
+            snaps = json.loads(raw) if raw else []
+        except Exception as exc:                        # noqa: BLE001
+            log("ERROR applying space %s: %s" % (uuid, exc))
+            return False
+
+        leaving = remember_as if remember_as is not None else self.active
+        if leaving:
+            self.store_snapshot(leaving, snaps)
+        if not known:
+            # first time we see this space: inherit what was on screen
+            self.store_snapshot(uuid, snaps)
+
+        self.active = uuid
+        self.cfg["active"] = uuid
+        save_config(self.cfg)
+        return True
+
+    def plan_for(self, uuid):
+        return dict(self.screens_of(uuid))
+
+
+# --------------------------------------------------------------------------- #
+# commands
+# --------------------------------------------------------------------------- #
+
+def wait_for_services(bus, timeout=300):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if bus.has_name(PLASMA_NAME) and bus.has_name(KWIN_NAME):
+                return True
+        except Exception:                               # noqa: BLE001
+            pass
+        time.sleep(2)
+    return False
+
+
+def cmd_daemon(_args):
+    bus = Bus()
+    if not wait_for_services(bus):
+        log("plasmashell / kwin never appeared on the bus; giving up")
+        return 1
+    time.sleep(3)                     # let plasmashell build its containments
+
+    sp = Spaces()
+    current = bus.current_desktop()
+    log("daemon starting; current desktop %s" % current)
+    sp.switch_to(current, remember_as=current)
+
+    loop = GLib.MainLoop()
+    pending = {"id": 0}
+
+    def do_switch(uuid):
+        pending["id"] = 0
+        sp.switch_to(uuid)
+        return False
+
+    def on_kwin(_c, _s, _p, _i, signal_name, params):
+        if signal_name == "currentChanged":
+            uuid = params.unpack()[0]
+            log("switch -> %s" % uuid)
+            # coalesce rapid swipes: only paint the desktop we land on
+            if pending["id"]:
+                GLib.source_remove(pending["id"])
+            pending["id"] = GLib.timeout_add(120, do_switch, uuid)
+        elif signal_name == "desktopRemoved":
+            uuid = params.unpack()[0]
+            if sp.cfg["spaces"].pop(uuid, None) is not None:
+                log("desktop removed; dropped its space %s" % uuid)
+                save_config(sp.cfg)
+        elif signal_name == "desktopCreated":
+            log("desktop created: %s" % params.unpack()[0])
+
+    bus.conn.signal_subscribe(KWIN_NAME, KWIN_IFACE, None, KWIN_PATH, None,
+                              Gio.DBusSignalFlags.NONE, on_kwin)
+
+    def on_owner(_c, _s, _p, _i, _sig, params):
+        name, _old, new = params.unpack()
+        if name == PLASMA_NAME and new:
+            log("plasmashell restarted; re-applying current space")
+            GLib.timeout_add_seconds(
+                5, lambda: do_switch(bus.current_desktop()))
+
+    bus.conn.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus",
+                              "NameOwnerChanged", "/org/freedesktop/DBus", None,
+                              Gio.DBusSignalFlags.NONE, on_owner)
+
+    for s in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, s, lambda: (loop.quit(), False)[1])
+
+    log("daemon ready")
+    loop.run()
+    log("daemon stopped")
+    return 0
+
+
+def cmd_apply(_args):
+    sp = Spaces()
+    cur = sp.bus.current_desktop()
+    ok = sp.switch_to(cur, remember_as=cur)
+    print("applied space for %s" % cur if ok else "failed")
+    return 0 if ok else 1
+
+
+def cmd_capture(_args):
+    sp = Spaces()
+    cur = sp.bus.current_desktop()
+    sp.store_snapshot(cur, sp.snapshot())
+    tgt = current_desktop_target()
+    if tgt:
+        sp.space(cur)["folder"] = tgt
+    sp.cfg["active"] = cur
+    save_config(sp.cfg)
+    print("captured the current wallpaper, folder and icon layout into this space")
+    return 0
+
+
+def cmd_status(_args):
+    sp = Spaces()
+    cur = sp.bus.current_desktop()
+    print("config     : %s" % CONFIG_FILE)
+    print("~/Desktop  : %s" % (("symlink -> %s" % current_desktop_target())
+                               if desktop_link_ok() else "REAL DIRECTORY (run init)"))
+    print("current    : %s\n" % cur)
+    for pos, uuid, name in sorted(sp.bus.desktops()):
+        mark = "*" if uuid == cur else " "
+        print("%s Desktop %d  %-10s  %s" % (mark, pos + 1, name, uuid))
+        space = sp.cfg["spaces"].get(uuid)
+        if not space:
+            print("      (not configured yet)")
+            continue
+        print("      folder   : %s" % space.get("folder", "(none)"))
+        for screen, st in sorted(space.get("screens", {}).items()):
+            print("      screen %s : wallpaper %s" % (screen, st.get("image") or "(unset)"))
+            print("                 icon layout saved: %s"
+                  % ("yes" if st.get("positions") else "no"))
+    return 0
+
+
+def cmd_init(args):
+    """Turn ~/Desktop into a symlink and give every Virtual Desktop a folder."""
+    sp = Spaces()
+    base = os.path.abspath(os.path.expanduser(args[0])) if args else DEFAULT_BASE
+    sp.cfg["base"] = base
+    os.makedirs(base, exist_ok=True)
+    cur = sp.bus.current_desktop()
+    desktops = sorted(sp.bus.desktops())
+
+    def folder_for(pos, name):
+        label = (name or "Desktop %d" % (pos + 1)).replace("/", "_")
+        return os.path.join(base, label)
+
+    # -- make ~/Desktop a symlink, moving the existing content into the
+    #    folder of whichever desktop is on screen right now ----------------- #
+    if os.path.exists(DESKTOP_LINK) and not os.path.islink(DESKTOP_LINK):
+        pos, uuid, name = next((d for d in desktops if d[1] == cur), desktops[0])
+        target = folder_for(pos, name)
+        os.makedirs(target, exist_ok=True)
+        moved = 0
+        for entry in os.listdir(DESKTOP_LINK):
+            src = os.path.join(DESKTOP_LINK, entry)
+            dst = os.path.join(target, entry)
+            if os.path.exists(dst):
+                print("  skipping %s: already in %s" % (entry, target))
+                continue
+            os.rename(src, dst)
+            moved += 1
+        rest = os.listdir(DESKTOP_LINK)
+        if rest:
+            print("~/Desktop still contains %d item(s); not converting it."
+                  % len(rest), file=sys.stderr)
+            return 1
+        os.rmdir(DESKTOP_LINK)
+        os.symlink(target, DESKTOP_LINK)
+        print("moved %d item(s) into %s and made ~/Desktop a symlink" % (moved, target))
+
+    snaps = sp.snapshot()
+    by_screen = {str(s["screen"]): s for s in snaps if str(s["screen"]) != "-1"}
+    if not by_screen:
+        print("no desktop containment found -- is Plasma running?", file=sys.stderr)
+        return 1
+
+    for pos, uuid, name in desktops:
+        space = sp.space(uuid)
+        folder = space.get("folder") or folder_for(pos, name)
+        os.makedirs(folder, exist_ok=True)
+        space["folder"] = folder
+        screens = space.setdefault("screens", {})
+        for screen, snap in by_screen.items():
+            if screen in screens:
+                continue
+            screens[screen] = {
+                "positions": snap.get("positions") or "" if uuid == cur else "",
+                "sortMode": snap.get("sortMode") or "",
+                "wallpaperPlugin": snap.get("wallpaperPlugin") or DEFAULT_WALLPAPER_PLUGIN,
+                "image": snap.get("image") or "",
+                "fillMode": snap.get("fillMode") or "",
+                "color": snap.get("color") or "",
+            }
+        print("Desktop %d (%s) -> %s" % (pos + 1, name, folder))
+
+    sp.cfg["active"] = cur
+    save_config(sp.cfg)
+    print("\nwrote %s" % CONFIG_FILE)
+    return 0
+
+
+def cmd_doctor(_args):
+    ok = True
+    sp = Spaces()
+    print("~/Desktop is a symlink      : %s" % ("yes" if desktop_link_ok() else "NO"))
+    ok &= desktop_link_ok()
+    try:
+        sp.bus.current_desktop()
+        print("KWin VirtualDesktopManager  : reachable")
+    except Exception as exc:                            # noqa: BLE001
+        print("KWin VirtualDesktopManager  : FAILED (%s)" % exc)
+        ok = False
+    try:
+        n = len(sp.snapshot())
+        print("Plasma scripting            : reachable (%d desktop containment(s))" % n)
+        ok &= n > 0
+    except Exception as exc:                            # noqa: BLE001
+        print("Plasma scripting            : FAILED (%s)" % exc)
+        ok = False
+    configured = len(sp.cfg["spaces"])
+    print("configured spaces           : %d" % configured)
+    ok &= configured > 0
+    print("\n%s" % ("all good" if ok else "problems found -- see above"))
+    return 0 if ok else 1
+
+
+COMMANDS = {
+    "daemon": cmd_daemon,
+    "apply": cmd_apply,
+    "capture": cmd_capture,
+    "status": cmd_status,
+    "init": cmd_init,
+    "doctor": cmd_doctor,
+}
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd = COMMANDS.get(argv[1])
+    if not cmd:
+        print("unknown command: %s" % argv[1], file=sys.stderr)
+        return 2
+    return cmd(argv[2:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
