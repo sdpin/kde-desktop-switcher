@@ -159,6 +159,19 @@ and hand the same wallpaper to two desktops.
 Icon layouts are not captured automatically at all; `kde-spaces capture` saves
 the current arrangement when you want it kept.
 
+## Starting on a particular desktop
+
+KWin comes back on whichever desktop the session left off on, and has no
+setting for this. Add to `~/.config/kde-spaces/config.json`:
+
+```json
+"startup_desktop": "first"
+```
+
+`"first"` means the leftmost desktop; a desktop UUID (as `kde-spaces status`
+prints them) pins it to that one. Leave the key out to keep KWin's behaviour.
+A UUID that no longer exists is ignored rather than guessed at.
+
 ## Commands
 
 ```

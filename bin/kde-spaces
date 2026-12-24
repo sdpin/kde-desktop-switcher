@@ -194,6 +194,12 @@ class Bus:
     def current_desktop(self):
         return self.get_prop(KWIN_NAME, KWIN_PATH, KWIN_IFACE, "current")
 
+    def set_current_desktop(self, uuid):
+        self.call(KWIN_NAME, KWIN_PATH, "org.freedesktop.DBus.Properties",
+                  "Set", GLib.Variant("(ssv)",
+                                      (KWIN_IFACE, "current",
+                                       GLib.Variant("s", uuid))))
+
     def desktops(self):
         """[(position, uuid, name), ...]"""
         raw = self.get_prop(KWIN_NAME, KWIN_PATH, KWIN_IFACE, "desktops")
@@ -562,6 +568,27 @@ def cmd_daemon(_args):
     time.sleep(3)                     # let plasmashell build its containments
 
     sp = Spaces()
+
+    # KWin comes back on whichever desktop the session left off on. If a
+    # startup desktop is configured, go there first so every login starts in
+    # the same place.
+    wanted = sp.cfg.get("startup_desktop")
+    if wanted:
+        if wanted == "first":
+            desktops = sorted(bus.desktops())
+            wanted = desktops[0][1] if desktops else None
+        known = {d[1] for d in bus.desktops()}
+        if wanted and wanted in known:
+            if bus.current_desktop() != wanted:
+                try:
+                    bus.set_current_desktop(wanted)
+                    time.sleep(1)
+                    log("startup: moved to desktop %s" % wanted[:8])
+                except Exception as exc:                # noqa: BLE001
+                    log("ERROR moving to the startup desktop: %s" % exc)
+        elif wanted:
+            log("startup_desktop %s no longer exists; ignoring" % wanted[:8])
+
     current = bus.current_desktop()
     log("daemon starting; current desktop %s" % current)
     if not sp.screens_of(current):
