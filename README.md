@@ -97,11 +97,28 @@ creates a folder for each Virtual Desktop, and installs an autostart entry.
 ## Daily use
 
 * **Change a wallpaper** — right-click → *Configure Desktop and Wallpaper* on
-  the desktop you want. It is captured automatically when you swipe away.
+  the desktop you want, then **stay on that desktop for a few seconds**. The
+  daemon saves a change into the current space once the desktop has been quiet
+  for a moment; swiping away immediately just leaves the space as it was.
 * **Change the shortcuts** — put files or `.desktop` launchers into
   `~/Desktops/<Name>/`. Dragging onto the desktop also works: it lands in the
   current space's folder.
-* **Rearrange icons** — just drag them. Each space keeps its own layout.
+* **Rearrange icons** — just drag them, then pause a moment as above. Each
+  space keeps its own layout.
+
+### Why capture is delayed
+
+Reading the containment at the moment of a switch does not work: Plasma is
+already part-way through loading the space being entered, so what you read is
+a mixture of both and gets filed under the wrong desktop. The first version of
+this did exactly that, and after a few swipes every space held a neighbour's
+wallpaper and icon layout.
+
+So switching only ever *writes*. A separate check saves changes back, and only
+when all of these hold: no switch happened recently, the desktop did not move
+while the values were being read, and the same values turned up twice in a row.
+A saved icon layout is additionally rejected if it names files the space's own
+folder does not contain — the signature of a half-finished switch.
 
 ## Commands
 

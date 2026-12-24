@@ -235,12 +235,21 @@ for (var i = 0; i < cs.length; i++) { out.push(snapshotOf(cs[i])); }
 print(JSON.stringify(out));
 """
 
-JS_SWITCH = JS_PREAMBLE + r"""
+# Write only -- never read here.  Reading the containment at switch time is
+# what corrupted the saved spaces: by then Plasma is already part-way through
+# loading the space we are entering, so the "outgoing" look is a mixture of
+# both and gets filed under the wrong desktop.  Capture happens separately,
+# once the desktop has been quiet for a while (see Spaces.poll).
+#
+# No reloadConfig() either: it reparses the containment from the config file
+# on disk, which plasmashell only flushes every few seconds, so it can quietly
+# resurrect stale values.  Writing the keys is enough -- the wallpaper and the
+# Folder View both pick the new values up on their own.
+JS_APPLY = JS_PREAMBLE + r"""
 var PLAN = __PLAN__;
-var out = [], cs = desktopContainments();
+var cs = desktopContainments();
 for (var i = 0; i < cs.length; i++) {
     var d = cs[i];
-    out.push(snapshotOf(d));                    // record the space we are leaving
     var want = PLAN[String(d.screen)];
     if (!want) { continue; }
 
@@ -255,15 +264,13 @@ for (var i = 0; i < cs.length; i++) {
     d.currentConfigGroup = ["General"];
     d.writeConfig("positions", want.positions || "");
     if (want.sortMode) { d.writeConfig("sortMode", want.sortMode); }
-
-    d.reloadConfig();
 }
-print(JSON.stringify(out));
+print("ok");
 """
 
 
-def js_switch(plan):
-    return JS_SWITCH.replace("__PLAN__", json.dumps(plan))
+def js_apply(plan):
+    return JS_APPLY.replace("__PLAN__", json.dumps(plan))
 
 
 # --------------------------------------------------------------------------- #
@@ -271,11 +278,17 @@ def js_switch(plan):
 # --------------------------------------------------------------------------- #
 
 class Spaces:
+    # how long after our own writes we refuse to believe what we read back
+    SETTLE_SECONDS = 4.0
+
     def __init__(self):
         self.bus = Bus()
         self.cfg = load_config()
         self.active = self.cfg.get("active")
+        self.settle_until = 0.0
+        self.last_seen = None          # for the "stable across two polls" rule
 
+    # -- config access ---------------------------------------------------- #
     def space(self, uuid):
         return self.cfg["spaces"].setdefault(uuid, {})
 
@@ -285,65 +298,141 @@ class Spaces:
     def folder_of(self, uuid):
         return self.space(uuid).get("folder")
 
+    def plan_for(self, uuid):
+        return dict(self.screens_of(uuid))
+
     def snapshot(self):
         raw = self.bus.plasma_script(JS_SNAPSHOT).strip()
         return json.loads(raw) if raw else []
 
-    def store_snapshot(self, uuid, snaps):
-        if not uuid:
-            return
+    # -- switching -------------------------------------------------------- #
+    def switch_to(self, uuid):
+        """Paint `uuid`. Writes only -- nothing is read back or saved here."""
+        plan = self.plan_for(uuid)
+        if plan:
+            try:
+                self.bus.plasma_script(js_apply(plan))
+            except Exception as exc:                    # noqa: BLE001
+                log("ERROR applying space %s: %s" % (uuid, exc))
+                return False
+
+        # The folder swap comes *after* the config writes: the Folder View
+        # reads "positions" when it lists a folder, so the new layout has to
+        # already be in place when KDirNotify makes it re-list.
+        folder = self.folder_of(uuid)
+        if folder and point_desktop_at(folder):
+            self.bus.kdirnotify()
+
+        self.active = uuid
+        self.cfg["active"] = uuid
+        self.settle_until = time.time() + self.SETTLE_SECONDS
+        self.last_seen = None
+        save_config(self.cfg)
+        return True
+
+    # -- capturing what the user changed ---------------------------------- #
+    def positions_fit(self, uuid, positions):
+        """True if a positions string only names files this space really has.
+
+        This is the guard against the off-by-one that corrupted every space
+        before: a layout listing another folder's files is Plasma mid-switch,
+        not something the user arranged here.
+        """
+        if not positions:
+            return True
+        try:
+            data = json.loads(positions)
+        except ValueError:
+            return False
+        folder = self.folder_of(uuid)
+        if not folder or not os.path.isdir(folder):
+            return False
+        have = set(os.listdir(folder))
+        for entries in data.values():
+            # [cols, rows, name, x, y, name, x, y, ...]
+            for name in entries[2::3]:
+                if name.startswith("desktop:/"):
+                    name = name[len("desktop:/"):]
+                if name and name not in have:
+                    return False
+        return True
+
+    def store(self, uuid, snaps):
+        """Save an on-screen look as this space's own."""
         screens = self.screens_of(uuid)
         for s in snaps:
             key = str(s.get("screen"))
             if key == "-1":
-                continue                       # containment is off-screen
-            screens[key] = {
-                "positions": s.get("positions") or "",
+                continue
+            entry = dict(screens.get(key, {}))
+            entry.update({
                 "sortMode": s.get("sortMode") or "",
                 "wallpaperPlugin": s.get("wallpaperPlugin") or DEFAULT_WALLPAPER_PLUGIN,
                 "image": s.get("image") or "",
                 "fillMode": s.get("fillMode") or "",
                 "color": s.get("color") or "",
-            }
-        # remember where this space's files live
-        tgt = current_desktop_target()
-        if tgt and not self.space(uuid).get("folder"):
-            self.space(uuid)["folder"] = tgt
+            })
+            positions = s.get("positions") or ""
+            if self.positions_fit(uuid, positions):
+                entry["positions"] = positions
+            else:
+                log("ignoring a layout that names files %s does not have"
+                    % os.path.basename(self.folder_of(uuid) or "?"))
+                entry.setdefault("positions", "")
+            screens[key] = entry
+        if not self.space(uuid).get("folder"):
+            tgt = current_desktop_target()
+            if tgt:
+                self.space(uuid)["folder"] = tgt
 
-    def switch_to(self, uuid, remember_as=None):
-        known = bool(self.screens_of(uuid))
+    def poll(self):
+        """Notice wallpaper / layout changes the user made on this desktop.
 
-        # 1. swap the files first, so Plasma relists while we paint
-        folder = self.folder_of(uuid)
-        if folder and point_desktop_at(folder):
-            self.bus.kdirnotify()
-
-        # 2. snapshot the outgoing space + paint the incoming one, atomically
-        plan = self.plan_for(uuid)
+        Only acts when the desktop has been still for a while and the same
+        values turn up twice in a row, so a switch that is still settling can
+        never be filed as the user's choice.
+        """
+        if time.time() < self.settle_until:
+            return True
         try:
-            raw = self.bus.plasma_script(js_switch(plan)).strip()
-            snaps = json.loads(raw) if raw else []
-        except Exception as exc:                        # noqa: BLE001
-            log("ERROR applying space %s: %s" % (uuid, exc))
-            return False
+            before = self.bus.current_desktop()
+            if before != self.active:
+                return True              # a switch is in flight
+            snaps = self.snapshot()
+            if self.bus.current_desktop() != before:
+                return True              # it moved while we were reading
+        except Exception:                                # noqa: BLE001
+            return True
 
-        leaving = remember_as if remember_as is not None else self.active
-        # `snaps` is the look from *before* we painted. Keep it only when it
-        # really belongs to another space -- re-applying the space we are
-        # already on must never overwrite what that space has saved.
-        if leaving and leaving != uuid:
-            self.store_snapshot(leaving, snaps)
-        if not known:
-            # first time we see this space: inherit what was on screen
-            self.store_snapshot(uuid, snaps)
+        key = json.dumps(snaps, sort_keys=True)
+        if key != self.last_seen:
+            self.last_seen = key         # seen once; wait for it to repeat
+            return True
 
-        self.active = uuid
-        self.cfg["active"] = uuid
+        wanted = self.plan_for(before)
+        changed = False
+        for s in snaps:
+            scr = str(s.get("screen"))
+            cur = wanted.get(scr, {})
+            if (s.get("image") or "") != cur.get("image", "") or \
+               (s.get("positions") or "") != cur.get("positions", ""):
+                changed = True
+        if not changed:
+            return True
+
+        self.store(before, snaps)
         save_config(self.cfg)
+        log("saved this desktop's current wallpaper/layout into its space")
         return True
 
-    def plan_for(self, uuid):
-        return dict(self.screens_of(uuid))
+    def adopt_current(self, uuid):
+        """Give a space we have never seen whatever is on screen now."""
+        try:
+            self.store(uuid, self.snapshot())
+        except Exception as exc:                        # noqa: BLE001
+            log("ERROR adopting space %s: %s" % (uuid, exc))
+            return
+        save_config(self.cfg)
 
 
 # --------------------------------------------------------------------------- #
@@ -372,13 +461,19 @@ def cmd_daemon(_args):
     sp = Spaces()
     current = bus.current_desktop()
     log("daemon starting; current desktop %s" % current)
-    sp.switch_to(current, remember_as=current)
+    if not sp.screens_of(current):
+        sp.adopt_current(current)
+    sp.switch_to(current)
 
     loop = GLib.MainLoop()
     pending = {"id": 0}
 
     def do_switch(uuid):
         pending["id"] = 0
+        if uuid != bus.current_desktop():
+            return False          # the user has already swiped past this one
+        if not sp.screens_of(uuid):
+            sp.adopt_current(uuid)
         sp.switch_to(uuid)
         return False
 
@@ -389,14 +484,25 @@ def cmd_daemon(_args):
             # coalesce rapid swipes: only paint the desktop we land on
             if pending["id"]:
                 GLib.source_remove(pending["id"])
-            pending["id"] = GLib.timeout_add(120, do_switch, uuid)
+            pending["id"] = GLib.timeout_add(250, do_switch, uuid)
         elif signal_name == "desktopRemoved":
             uuid = params.unpack()[0]
             if sp.cfg["spaces"].pop(uuid, None) is not None:
                 log("desktop removed; dropped its space %s" % uuid)
                 save_config(sp.cfg)
         elif signal_name == "desktopCreated":
-            log("desktop created: %s" % params.unpack()[0])
+            uuid, data = params.unpack()
+            name = data[2] if len(data) > 2 else ""
+            folder = os.path.join(sp.cfg.get("base", DEFAULT_BASE),
+                                  (name or uuid[:8]).replace("/", "_"))
+            try:
+                os.makedirs(folder, exist_ok=True)
+            except OSError as exc:
+                log("ERROR creating %s: %s" % (folder, exc))
+                return
+            sp.space(uuid)["folder"] = folder
+            save_config(sp.cfg)
+            log("desktop created: %s -> %s" % (name or uuid, folder))
 
     bus.conn.signal_subscribe(KWIN_NAME, KWIN_IFACE, None, KWIN_PATH, None,
                               Gio.DBusSignalFlags.NONE, on_kwin)
@@ -415,6 +521,9 @@ def cmd_daemon(_args):
     for s in (signal.SIGTERM, signal.SIGINT):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, s, lambda: (loop.quit(), False)[1])
 
+    # notice wallpaper / layout changes the user makes, once they have settled
+    GLib.timeout_add_seconds(2, sp.poll)
+
     log("daemon ready")
     loop.run()
     log("daemon stopped")
@@ -424,7 +533,7 @@ def cmd_daemon(_args):
 def cmd_apply(_args):
     sp = Spaces()
     cur = sp.bus.current_desktop()
-    ok = sp.switch_to(cur, remember_as=cur)
+    ok = sp.switch_to(cur)
     print("applied space for %s" % cur if ok else "failed")
     return 0 if ok else 1
 
@@ -432,7 +541,7 @@ def cmd_apply(_args):
 def cmd_capture(_args):
     sp = Spaces()
     cur = sp.bus.current_desktop()
-    sp.store_snapshot(cur, sp.snapshot())
+    sp.store(cur, sp.snapshot())
     tgt = current_desktop_target()
     if tgt:
         sp.space(cur)["folder"] = tgt
