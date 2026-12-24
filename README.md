@@ -82,6 +82,31 @@ Being in the `input` group lets any program you run read raw events from every
 input device, keyboard included. Decide whether that trade is worth it before
 running the script.
 
+## Faster wallpaper fade (optional)
+
+Plasma crossfades the wallpaper over about 1.5s — 1000ms of fade plus a 500ms
+hold on the outgoing image — while the icons swap instantly, so a desktop
+switch reads as two separate changes. The duration is hardcoded in Plasma's
+`org.kde.image` package and the old `TransitionAnimationDuration` setting that
+used to control it was removed upstream, so there is no supported way to
+change it.
+
+```sh
+./set-wallpaper-fade.sh 300      # fade over 300ms
+./set-wallpaper-fade.sh --restore
+```
+
+This copies Plasma's own wallpaper package to `~/.local/share`, which takes
+precedence, and edits that one number. Nothing under `/usr` is touched.
+
+The copy shadows Plasma's package, so after a Plasma update it is a stale
+fork: re-run the script (it always re-copies from `/usr` first). `kde-spaces
+doctor` warns once the versions have drifted apart.
+
+If you would rather hold the icons back to land with the fade instead of
+shortening it, set `"folder_delay_ms": 450` in
+`~/.config/kde-spaces/config.json`.
+
 ## Install
 
 ```sh

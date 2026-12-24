@@ -59,6 +59,11 @@ PLASMA_PATH = "/PlasmaShell"
 PLASMA_IFACE = "org.kde.PlasmaShell"
 
 DEFAULT_WALLPAPER_PLUGIN = "org.kde.image"
+
+# Icons swap the moment the desktop changes. Set "folder_delay_ms" in the
+# config file to hold them back, if you would rather they landed together
+# with the wallpaper fade instead of ahead of it.
+DEFAULT_FOLDER_DELAY_MS = 0
 MAX_LOG_BYTES = 256 * 1024
 DEBUG = bool(os.environ.get("KDE_SPACES_DEBUG"))
 
@@ -312,7 +317,20 @@ class Spaces:
         return json.loads(raw) if raw else []
 
     # -- switching -------------------------------------------------------- #
-    def switch_to(self, uuid):
+    def apply_folder(self, uuid):
+        """Point ~/Desktop at this space's folder and make Plasma re-list it."""
+        folder = self.folder_of(uuid)
+        if folder and point_desktop_at(folder):
+            self.bus.kdirnotify()
+        return False            # so it can be used as a GLib timeout callback
+
+    def folder_delay_ms(self):
+        try:
+            return int(self.cfg.get("folder_delay_ms", DEFAULT_FOLDER_DELAY_MS))
+        except (TypeError, ValueError):
+            return DEFAULT_FOLDER_DELAY_MS
+
+    def switch_to(self, uuid, defer_folder=False):
         """Paint `uuid`. Writes only -- nothing is read back or saved here."""
         plan = self.plan_for(uuid)
         debug("apply %s image=%s" % (
@@ -326,10 +344,10 @@ class Spaces:
 
         # The folder swap comes *after* the config writes: the Folder View
         # reads "positions" when it lists a folder, so the new layout has to
-        # already be in place when KDirNotify makes it re-list.
-        folder = self.folder_of(uuid)
-        if folder and point_desktop_at(folder):
-            self.bus.kdirnotify()
+        # already be in place when KDirNotify makes it re-list. The daemon
+        # defers it a little further so it lands with the wallpaper fade.
+        if not defer_folder:
+            self.apply_folder(uuid)
 
         self.active = uuid
         self.cfg["active"] = uuid
@@ -527,7 +545,13 @@ def cmd_daemon(_args):
     sp.switch_to(current)
 
     loop = GLib.MainLoop()
-    pending = {"id": 0}
+    pending = {"id": 0, "folder": 0}
+
+    def swap_folder(uuid):
+        pending["folder"] = 0
+        if uuid == bus.current_desktop():
+            sp.apply_folder(uuid)
+        return False
 
     def do_switch(uuid):
         pending["id"] = 0
@@ -535,7 +559,15 @@ def cmd_daemon(_args):
             return False          # the user has already swiped past this one
         if not sp.screens_of(uuid):
             sp.adopt_current(uuid)
-        sp.switch_to(uuid)
+        if pending["folder"]:
+            GLib.source_remove(pending["folder"])
+            pending["folder"] = 0
+        delay = sp.folder_delay_ms()
+        sp.switch_to(uuid, defer_folder=bool(delay))
+        if delay:
+            # let the wallpaper fade get going, so the icons do not snap a
+            # second ahead of it
+            pending["folder"] = GLib.timeout_add(delay, swap_folder, uuid)
         return False
 
     def on_kwin(_c, _s, _p, _i, signal_name, params):
@@ -723,6 +755,30 @@ def cmd_doctor(_args):
     configured = len(sp.cfg["spaces"])
     print("configured spaces           : %d" % configured)
     ok &= configured > 0
+
+    # the optional wallpaper-fade override shadows Plasma's own package, so
+    # say something once Plasma has moved on underneath it
+    override = os.path.expanduser(
+        "~/.local/share/plasma/wallpapers/org.kde.image")
+    stamp = os.path.join(override, ".patched-against")
+    if os.path.isdir(override):
+        patched = ""
+        if os.path.exists(stamp):
+            with open(stamp) as fh:
+                patched = fh.read().strip()
+        try:
+            import subprocess
+            now = subprocess.run(["pacman", "-Q", "plasma-workspace"],
+                                 capture_output=True, text=True).stdout.strip()
+        except Exception:                               # noqa: BLE001
+            now = ""
+        if now and patched and now != patched:
+            print("wallpaper fade override     : STALE")
+            print("    patched against %s but Plasma is now %s" % (patched, now))
+            print("    re-run ./set-wallpaper-fade.sh <ms>, or --restore")
+        else:
+            print("wallpaper fade override     : active (%s)"
+                  % (patched or "unknown"))
     print("\n%s" % ("all good" if ok else "problems found -- see above"))
     return 0 if ok else 1
 
