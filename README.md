@@ -97,28 +97,41 @@ creates a folder for each Virtual Desktop, and installs an autostart entry.
 ## Daily use
 
 * **Change a wallpaper** — right-click → *Configure Desktop and Wallpaper* on
-  the desktop you want, then **stay on that desktop for a few seconds**. The
-  daemon saves a change into the current space once the desktop has been quiet
-  for a moment; swiping away immediately just leaves the space as it was.
+  the desktop you want and pick an image, then stay there a few seconds. It is
+  saved as that desktop's own.
+  One limitation: an image that is **already another desktop's wallpaper** is
+  not picked up automatically (see below). To give two desktops the same
+  wallpaper on purpose, set it and run `kde-spaces capture`.
 * **Change the shortcuts** — put files or `.desktop` launchers into
   `~/Desktops/<Name>/`. Dragging onto the desktop also works: it lands in the
   current space's folder.
 * **Rearrange icons** — just drag them, then pause a moment as above. Each
   space keeps its own layout.
 
-### Why capture is delayed
+### Why a wallpaper is only picked up when it is new
 
-Reading the containment at the moment of a switch does not work: Plasma is
-already part-way through loading the space being entered, so what you read is
-a mixture of both and gets filed under the wrong desktop. The first version of
-this did exactly that, and after a few swipes every space held a neighbour's
-wallpaper and icon layout.
+Plasma has one desktop containment, and this re-dresses it on every switch.
+Reading it back to learn what the user changed means telling two things apart:
+*the user picked this*, and *Plasma has not caught up with the space we just
+applied*. Timing guards are not enough — settle windows, re-reads and
+stability checks all still let a neighbour's wallpaper be laundered into the
+current space, and because each bad save was then treated as the truth, the
+desktops steadily collapsed onto two or three shared wallpapers.
 
-So switching only ever *writes*. A separate check saves changes back, and only
-when all of these hold: no switch happened recently, the desktop did not move
-while the values were being read, and the same values turned up twice in a row.
-A saved icon layout is additionally rejected if it names files the space's own
-folder does not contain — the signature of a half-finished switch.
+The rule that holds is not about timing: a wallpaper is saved only if it is
+one never written for *any* space. Plasma lagging can only ever show some
+other space's wallpaper, so it can never pass the test, no matter how the
+timing falls. The cost is the limitation above, and `kde-spaces capture`
+covers it.
+
+Switching itself only ever *writes*, and writes the config before swapping the
+folder, since the Folder View reads `positions` when it lists. There is no
+`reloadConfig()`: it reparses the containment from the config file, which
+plasmashell flushes only every few seconds, so it could resurrect stale values
+and hand the same wallpaper to two desktops.
+
+Icon layouts are not captured automatically at all; `kde-spaces capture` saves
+the current arrangement when you want it kept.
 
 ## Commands
 

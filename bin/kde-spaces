@@ -60,6 +60,7 @@ PLASMA_IFACE = "org.kde.PlasmaShell"
 
 DEFAULT_WALLPAPER_PLUGIN = "org.kde.image"
 MAX_LOG_BYTES = 256 * 1024
+DEBUG = bool(os.environ.get("KDE_SPACES_DEBUG"))
 
 
 # --------------------------------------------------------------------------- #
@@ -77,6 +78,11 @@ def log(msg):
             fh.write(line + "\n")
     except OSError:
         pass
+
+
+def debug(msg):
+    if DEBUG:
+        log("debug: " + msg)
 
 
 def load_config():
@@ -309,6 +315,8 @@ class Spaces:
     def switch_to(self, uuid):
         """Paint `uuid`. Writes only -- nothing is read back or saved here."""
         plan = self.plan_for(uuid)
+        debug("apply %s image=%s" % (
+            uuid[:8], os.path.basename(plan.get("0", {}).get("image", "-"))))
         if plan:
             try:
                 self.bus.plasma_script(js_apply(plan))
@@ -385,12 +393,32 @@ class Spaces:
             if tgt:
                 self.space(uuid)["folder"] = tgt
 
-    def poll(self):
-        """Notice wallpaper / layout changes the user made on this desktop.
+    def known_images(self):
+        """Every wallpaper we have ever written for any space."""
+        out = set()
+        for space in self.cfg["spaces"].values():
+            for st in space.get("screens", {}).values():
+                if st.get("image"):
+                    out.add(st["image"])
+        return out
 
-        Only acts when the desktop has been still for a while and the same
-        values turn up twice in a row, so a switch that is still settling can
-        never be filed as the user's choice.
+    def poll(self):
+        """Notice a wallpaper the user picked, and nothing else.
+
+        The hard problem here is telling "the user chose this" apart from
+        "Plasma has not caught up with the space we just applied". Timing
+        guards alone did not do it -- the daemon kept laundering a neighbour's
+        wallpaper into the current space until every desktop shared two or
+        three between them.
+
+        So the test is not about timing: a wallpaper is only accepted when it
+        is one we have never written for *any* space. Our own lag can only
+        ever show some other space's wallpaper, so it can never pass. The cost
+        is that deliberately giving two desktops the same wallpaper has to go
+        through `kde-spaces capture`.
+
+        Icon layouts are not captured here at all; `kde-spaces capture` does
+        that too, on request.
         """
         if time.time() < self.settle_until:
             return True
@@ -404,35 +432,68 @@ class Spaces:
         except Exception:                                # noqa: BLE001
             return True
 
-        key = json.dumps(snaps, sort_keys=True)
+        key = json.dumps([s.get("image") for s in snaps], sort_keys=True)
         if key != self.last_seen:
             self.last_seen = key         # seen once; wait for it to repeat
             return True
 
-        wanted = self.plan_for(before)
+        screens = self.screens_of(before)
+        known = self.known_images()
         changed = False
         for s in snaps:
             scr = str(s.get("screen"))
-            cur = wanted.get(scr, {})
-            if (s.get("image") or "") != cur.get("image", "") or \
-               (s.get("positions") or "") != cur.get("positions", ""):
-                changed = True
-        if not changed:
-            return True
-
-        self.store(before, snaps)
-        save_config(self.cfg)
-        log("saved this desktop's current wallpaper/layout into its space")
+            if scr == "-1":
+                continue
+            image = s.get("image") or ""
+            if not image or image in known:
+                continue                 # unchanged, or possibly our own lag
+            entry = dict(screens.get(scr, {}))
+            entry["image"] = image
+            entry.setdefault("positions", "")
+            entry["wallpaperPlugin"] = (s.get("wallpaperPlugin")
+                                        or DEFAULT_WALLPAPER_PLUGIN)
+            entry["fillMode"] = s.get("fillMode") or entry.get("fillMode", "")
+            screens[scr] = entry
+            changed = True
+            log("new wallpaper on this desktop, saved: %s"
+                % os.path.basename(image))
+        if changed:
+            save_config(self.cfg)
         return True
 
     def adopt_current(self, uuid):
-        """Give a space we have never seen whatever is on screen now."""
+        """Set a never-seen space up without giving it a wallpaper.
+
+        Taking whatever is on screen would hand the new desktop a copy of its
+        neighbour's wallpaper and freeze it there. Leaving the wallpaper unset
+        means the desktop simply keeps showing whatever was there until the
+        user picks one, which is then saved as its own.
+        """
+        screens = self.screens_of(uuid)
         try:
-            self.store(uuid, self.snapshot())
+            snaps = self.snapshot()
         except Exception as exc:                        # noqa: BLE001
             log("ERROR adopting space %s: %s" % (uuid, exc))
             return
+        for s in snaps:
+            scr = str(s.get("screen"))
+            if scr == "-1":
+                continue
+            screens.setdefault(scr, {
+                "positions": "",
+                "sortMode": s.get("sortMode") or "",
+                "wallpaperPlugin": s.get("wallpaperPlugin") or DEFAULT_WALLPAPER_PLUGIN,
+                "image": "",
+                "fillMode": "",
+                "color": "",
+            })
+        if not self.space(uuid).get("folder"):
+            tgt = current_desktop_target()
+            if tgt:
+                self.space(uuid)["folder"] = tgt
         save_config(self.cfg)
+        log("new space %s set up; it has no wallpaper of its own yet"
+            % uuid[:8])
 
 
 # --------------------------------------------------------------------------- #
