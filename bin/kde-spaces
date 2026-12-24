@@ -328,7 +328,10 @@ class Spaces:
             return False
 
         leaving = remember_as if remember_as is not None else self.active
-        if leaving:
+        # `snaps` is the look from *before* we painted. Keep it only when it
+        # really belongs to another space -- re-applying the space we are
+        # already on must never overwrite what that space has saved.
+        if leaving and leaving != uuid:
             self.store_snapshot(leaving, snaps)
         if not known:
             # first time we see this space: inherit what was on screen
