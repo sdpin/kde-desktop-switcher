@@ -112,6 +112,14 @@ def save_config(cfg):
         json.dump(cfg, fh, indent=2, sort_keys=True)
         fh.write("\n")
     os.replace(tmp, CONFIG_FILE)
+    return config_mtime()
+
+
+def config_mtime():
+    try:
+        return os.stat(CONFIG_FILE).st_mtime_ns
+    except OSError:
+        return 0
 
 
 # --------------------------------------------------------------------------- #
@@ -298,6 +306,20 @@ class Spaces:
         self.active = self.cfg.get("active")
         self.settle_until = 0.0
         self.last_seen = None          # for the "stable across two polls" rule
+        self.cfg_mtime = config_mtime()
+
+    def maybe_reload(self):
+        """Pick up edits made to the config file while we are running.
+
+        Without this the daemon holds the file it read at startup and writes
+        it back on every save, silently undoing anything edited meanwhile --
+        which is how a stale folder_delay_ms survived being set back to 0.
+        """
+        mtime = config_mtime()
+        if mtime and mtime != self.cfg_mtime:
+            self.cfg = load_config()
+            self.cfg_mtime = mtime
+            log("config file changed on disk; reloaded it")
 
     # -- config access ---------------------------------------------------- #
     def space(self, uuid):
@@ -332,6 +354,7 @@ class Spaces:
 
     def switch_to(self, uuid, defer_folder=False):
         """Paint `uuid`. Writes only -- nothing is read back or saved here."""
+        self.maybe_reload()
         plan = self.plan_for(uuid)
         debug("apply %s image=%s" % (
             uuid[:8], os.path.basename(plan.get("0", {}).get("image", "-"))))
@@ -353,7 +376,7 @@ class Spaces:
         self.cfg["active"] = uuid
         self.settle_until = time.time() + self.SETTLE_SECONDS
         self.last_seen = None
-        save_config(self.cfg)
+        self.cfg_mtime = save_config(self.cfg)
         return True
 
     # -- capturing what the user changed ---------------------------------- #
@@ -440,6 +463,7 @@ class Spaces:
         """
         if time.time() < self.settle_until:
             return True
+        self.maybe_reload()
         try:
             before = self.bus.current_desktop()
             if before != self.active:
@@ -476,7 +500,7 @@ class Spaces:
             log("new wallpaper on this desktop, saved: %s"
                 % os.path.basename(image))
         if changed:
-            save_config(self.cfg)
+            self.cfg_mtime = save_config(self.cfg)
         return True
 
     def adopt_current(self, uuid):

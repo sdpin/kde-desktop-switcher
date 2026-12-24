@@ -103,9 +103,10 @@ The copy shadows Plasma's package, so after a Plasma update it is a stale
 fork: re-run the script (it always re-copies from `/usr` first). `kde-spaces
 doctor` warns once the versions have drifted apart.
 
-If you would rather hold the icons back to land with the fade instead of
-shortening it, set `"folder_delay_ms": 450` in
-`~/.config/kde-spaces/config.json`.
+`"folder_delay_ms"` in `~/.config/kde-spaces/config.json` controls when the
+icons swap: `0` is instant, a value in milliseconds holds them back so they
+land with the fade rather than ahead of it. The daemon picks up edits to that
+file while it is running — no restart needed.
 
 ## Install
 
