@@ -40,6 +40,48 @@ The daemon listens for `org.kde.KWin.VirtualDesktopManager.currentChanged`
 over D-Bus. No polling, no new dependencies — it uses GLib/GIO, which is
 already installed with Plasma.
 
+## Gestures and Show Desktop
+
+KWin 6.8 hardcodes its touchpad gestures — finger counts live in C++ and there
+is no setting for them. What ships with Plasma 6.8 on Wayland:
+
+| Gesture | Action |
+| --- | --- |
+| three fingers left / right | previous / next Virtual Desktop |
+| four fingers up | Overview — all windows on this desktop (Mission Control) |
+| four fingers down | Grid View — all Virtual Desktops at once |
+| three fingers up / down | unused |
+
+This project changes two things around that:
+
+* **The Overview hot corner is off.** `[Effect-overview] BorderActivate=9`
+  and `BorderActivateAll=9` in `kwinrc` (9 = `ElectricNone`), plus their
+  `TouchBorderActivate*` equivalents. Every other screen edge is untouched.
+* **A real Show Desktop on `Meta+Shift+D`.** KWin's own bundled `minimizeall`
+  script is enabled (`[Plugins] minimizeallEnabled=true`). It minimizes every
+  window on the current desktop and restores exactly those on a second press —
+  unlike `Meta+D`, which is only a peek. The *Minimize All Windows* widget in
+  the panel does the same thing.
+
+### Optional: three-finger up / down
+
+`bin/kde-gestures` claims the two finger counts KWin leaves unused, by reading
+libinput's own swipe events and firing an existing KDE global shortcut over
+D-Bus. It never injects input, so the built-in gestures keep working.
+
+    three fingers up   ->  Overview
+    three fingers down ->  Show Desktop (MinimizeAll)
+
+It is **not installed by `install.sh`**, because it needs two privileged steps:
+
+```sh
+./setup-gestures.sh     # installs libinput-tools, adds you to the "input" group
+```
+
+Being in the `input` group lets any program you run read raw events from every
+input device, keyboard included. Decide whether that trade is worth it before
+running the script.
+
 ## Install
 
 ```sh
@@ -70,6 +112,8 @@ kde-spaces capture    save the current look into the current space
 kde-spaces doctor     check the installation
 kde-spaces init [DIR] create folders and seed the config
 kde-spaces daemon     the switcher itself (autostarted)
+
+kde-gestures check    show the touchpad gesture setup (optional component)
 ```
 
 Log: `~/.local/state/kde-spaces/kde-spaces.log`
